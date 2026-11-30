@@ -689,6 +689,78 @@ def _top_up_short_tracks(report_data, papers, score_map):
     return report_data
 
 
+def _ensure_top_papers(report_data, min_count=3):
+    """保证结尾的「值得深入阅读的 Top Papers」一定有内容。
+
+    report 变长后模型常在 JSON 尾部漏掉 top_papers，json_repair 又会静默把截断的尾部修掉，
+    整段就消失了。这里单独补一次：只让模型从已入选论文里挑并写推荐理由；
+    模型仍然失败时，退回用该条目的「核心贡献」当理由（都是模型写的中文，不编造新论文）。
+    """
+    top = report_data.get("top_papers")
+    if isinstance(top, list) and len(top) >= min_count:
+        return report_data
+
+    picks, seen = [], set()
+    for track in report_data.get("paper_tracks", []):
+        for item in track.get("recommended") or []:
+            title = str(item.get("title") or "")
+            if not title or title in seen:
+                continue
+            seen.add(title)
+            picks.append(item)
+    if not picks:
+        return report_data
+
+    lines = []
+    for i, item in enumerate(picks, 1):
+        lines.append(
+            f"{i}. 标题：{item.get('title', '')}\n"
+            f"   链接：{item.get('url', '')}\n"
+            f"   核心贡献：{(item.get('core_contribution') or '')[:200]}"
+        )
+    prompt = f"""# 任务
+从下面这些本周已入选的论文里挑 8-12 篇最值得深入阅读的，给每篇写 2-3 句中文推荐理由，
+说明「为什么值得读」（技术价值、是否可复现、对后续工作的启发）。只能依据给定信息，
+禁止编造数字、指标或结论。标题必须照抄。
+
+# 输出（纯 JSON，不要 Markdown 代码块）
+{{"top_papers": [{{"title": "照抄标题", "url": "链接", "reason": "中文推荐理由"}}]}}
+
+# 候选
+{chr(10).join(lines)}
+"""
+    data = parse_json_response(call_llm(prompt, temperature=0.2, max_tokens=3000))
+    items = data.get("top_papers") if isinstance(data, dict) else None
+
+    by_title = {str(p.get("title")): p for p in picks}
+    out = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        rec = by_title.get(str(item.get("title") or ""))
+        if not rec:
+            continue
+        reason = re.sub(r"\s+", " ", str(item.get("reason") or "")).strip()[:200]
+        out.append({"title": rec["title"], "url": rec.get("url", ""), "reason": reason})
+        if len(out) >= 12:
+            break
+
+    if len(out) < min_count:
+        out = [
+            {
+                "title": p["title"],
+                "url": p.get("url", ""),
+                "reason": str(p.get("core_contribution") or "")[:160],
+            }
+            for p in picks[:8]
+        ]
+        print(f"   ⚠️ Top Papers 补写未成功，改用已入选条目的核心贡献（{len(out)} 条）")
+    else:
+        print(f"   ✅ Top Papers 已补齐 {len(out)} 条")
+    report_data["top_papers"] = out
+    return report_data
+
+
 def generate_report_with_llm(papers, score_map):
     if not papers:
         return None
@@ -985,11 +1057,7 @@ def generate_report_with_llm(papers, score_map):
         report_data = _enforce_framework_track(report_data)
         report_data = _enforce_exclusions(report_data)
         report_data = _top_up_short_tracks(report_data, papers, score_map)
-        if not report_data.get("top_papers"):
-            print(
-                "   ⚠️ 模型没返回 top_papers，本次报告不会有 Top Papers 段"
-                "（报告内容变长后被截断时常见，可调大 max_tokens 复跑）"
-            )
+        report_data = _ensure_top_papers(report_data)
     return report_data
 
 
