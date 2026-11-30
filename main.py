@@ -1,35 +1,12 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""AI 前沿周报生成器（基线：github.com/Gorgeous2greast/weekly_report 的 main.py）
-
-本版只做三处微调，其余逻辑、prompt、渲染、推送与线上版本保持一致：
-
-1. score_papers 由「一次调用评全部候选」改为「按赛道分桶 + 小批多次」。
-   线上版 RSI 的查询排在 ARXIV_QUERIES 末尾，候选落在列表尾部（实测 index 89/112），
-   一次性 prompt 三十多万字符，尾部容易漏评；分成小批后每个赛道每批都有，
-   同时单次请求体量降下来。
-2. 成稿 prompt 的「Top 8-12 篇」改为 14-18 篇，并给 5 个学术赛道写明每赛道 3-4 篇。
-   原来 8-12 篇摊到 5 个赛道，每类只有 1-2 篇，看起来就是「某类论文特别少」。
-3. 成稿后检查每个赛道的篇数：不足时再单独请求一次模型补写该赛道（只补到下限）。
-   补位内容同样由模型生成，代码不拼接任何正文。
-
-注意：正文、框架条目、评分一律由模型产出；代码不会用摘要原文或 release note 原文
-去填充中文段落。
-"""
-
-from __future__ import annotations
-
-import argparse
-import json
 import os
 import re
-import sys
+import json
 import time
-from datetime import datetime
-
+import requests
 import feedparser
 import markdown
-import requests
+from datetime import datetime, timedelta
+from typing import Optional
 from jinja2 import Environment, FileSystemLoader
 
 # ================= 1. 配置区 =================
@@ -43,9 +20,13 @@ HTTP_RETRIES = 3
 RECENT_DAYS = 7
 TOP_PAPERS_COUNT = "8-12"
 
-# ===== 微调新增：分批与配额 =====
+# ===== 微调：分批评分 + 赛道配额 =====
+# 线上版一次调用评全部候选，RSI 的查询排在 ARXIV_QUERIES 末尾，条目落在列表尾部，
+# 长请求容易被截断而整段拿不到评分。这里按赛道分桶、小批多次。
 SCORE_BATCH_SIZE = int(os.getenv("SCORE_BATCH_SIZE", "16"))
 SCORE_PER_TRACK_CAP = int(os.getenv("SCORE_PER_TRACK_CAP", "25"))
+
+# 成稿篇数：8-12 摊到 5 个赛道每类只有 1-2 篇，这是"某类特别少"的直接原因。
 REPORT_PAPER_TARGET_MIN = int(os.getenv("REPORT_PAPER_TARGET_MIN", "14"))
 REPORT_PAPER_TARGET_MAX = int(os.getenv("REPORT_PAPER_TARGET_MAX", "18"))
 
@@ -57,8 +38,6 @@ TRACK_LABELS = {
     "llm_training": "🏋️ LLM 训练/对齐",
     "rsi": "🔄 RSI / 自进化",
 }
-FRAMEWORK_TRACK_LABEL = "🛠️ 框架与基准动态"
-
 TRACK_MIN = {
     "rl": int(os.getenv("TRACK_MIN_RL", "3")),
     "coding_agent": int(os.getenv("TRACK_MIN_CODING", "3")),
@@ -66,15 +45,13 @@ TRACK_MIN = {
     "llm_training": int(os.getenv("TRACK_MIN_TRAINING", "3")),
     "rsi": int(os.getenv("TRACK_MIN_RSI", "3")),
 }
-TRACK_MAX = {
-    "rl": int(os.getenv("TRACK_MAX_RL", "3")),
-    "coding_agent": int(os.getenv("TRACK_MAX_CODING", "4")),
-    "agentic_rl": int(os.getenv("TRACK_MAX_AGENTIC", "3")),
-    "llm_training": int(os.getenv("TRACK_MAX_TRAINING", "4")),
-    "rsi": int(os.getenv("TRACK_MAX_RSI", "4")),
-}
-# 送进成稿 prompt 的候选：每赛道配额（合计 35 条左右，控制在 1 万 token 内）
-REPORT_CANDIDATE_PER_TRACK = int(os.getenv("REPORT_CANDIDATE_PER_TRACK", "7"))
+QUOTA_TEXT = "\n".join(
+    f"  - {TRACK_LABELS[k]}：{TRACK_MIN[k]}-{TRACK_MIN[k] + 1} 篇" for k in TRACK_ORDER
+)
+
+
+def _norm_title(title):
+    return re.sub(r"[^a-z0-9]+", "", (title or "").lower())
 
 # ===== arXiv 查询：分类锚定 + 布尔表达式 =====
 # 不再依赖标题/摘要的宽泛子串匹配，而是用 cat: 限定方向，再用布尔表达式捕捉具体内容。
@@ -91,7 +68,7 @@ ARXIV_QUERIES = [
     'abs:"self-generated data" OR abs:"self-improvement loop"',
 ]
 
-# 弱 RSI 信号：不作为 arXiv 查询条件，仅在已入选论文中做"赛道归类"时使用
+# 弱 RSI 信号：不作为 arXiv 查询条件，仅在已入选论文中做“赛道归类”时使用
 WEAK_RSI_KEYWORDS = [
     "self-refine", "self refine", "reflexion", "self-debug", "self debug",
     "self-instruct", "self instruct",
@@ -119,10 +96,16 @@ EXCLUDE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# ===== GitHub 源：只保留两个训练框架（沿用原清单，去掉两个已 404 的 RSI 仓库） =====
+# ===== GitHub 源：在 verl / ms-swift 之外，补充 RSI 基准与 coding agent 核心仓库 =====
 GITHUB_REPOS = [
+    # 原有训练框架（保留）
     "volcengine/verl",
     "modelscope/ms-swift",
+    # RSI 基准与框架
+    "scaleapi/rsi-benchmark",
+    "quqxui/RSI-Flow",
+    # Coding Agent 代表性仓库
+    "SWE-agent/SWE-agent",
 ]
 
 
@@ -204,47 +187,8 @@ def _has_exclusion(text: str) -> bool:
     return bool(EXCLUDE_PATTERN.search(text or ""))
 
 
-def _norm_title(title: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (title or "").lower())
-
-
-def _track_key(name: str) -> str:
-    """把模型给的 track_name 映射回内部 key。"""
-    raw = str(name or "")
-    low = raw.lower()
-    if "框架" in raw or "framework" in low:
-        return "framework"
-    if "rsi" in low or "自进化" in raw:
-        return "rsi"
-    if "coding" in low:
-        return "coding_agent"
-    if "agentic" in low or "多智能体" in raw:
-        return "agentic_rl"
-    if "训练" in raw or "对齐" in raw:
-        return "llm_training"
-    if "强化学习" in raw or re.search(r"\brl\b", low):
-        return "rl"
-    return "other"
-
-
-def _topic_to_track(paper: dict) -> str:
-    """把 _assign_topic_and_index 的 topic 映射成赛道，仅用于分组评分。"""
-    topic = paper.get("topic") or ""
-    if topic == "Framework Updates":
-        return "framework"
-    if topic.startswith("RSI"):
-        return "rsi"
-    if topic == "Coding Agent":
-        return "coding_agent"
-    if topic == "Agentic RL":
-        return "agentic_rl"
-    combined = f"{paper.get('title', '')} {paper.get('abstract', '')}"
-    if RL_EXACT_PATTERN.search(combined):
-        return "rl"
-    return "llm_training"
-
-
 # ================= 3. 论文获取：多源聚合 =================
+
 def _fetch_arxiv_papers() -> list[dict]:
     """
     按分类锚定的布尔查询从 arXiv 拉取论文。
@@ -369,7 +313,7 @@ def _fetch_hf_daily() -> list[dict]:
 
 
 def _fetch_github_releases() -> list[dict]:
-    """抓取训练框架的 latest release（保持线上版本行为）。"""
+    """抓取训练框架 / RSI 基准 / Coding Agent 仓库的 latest release。"""
     results = []
     for repo in GITHUB_REPOS:
         try:
@@ -469,7 +413,7 @@ def fetch_papers() -> list[dict]:
     多源聚合入口：
     1. arXiv 分类布尔查询（主力，coding agent + RSI 定向召回）
     2. HuggingFace Daily Papers（补充，关键词过滤）
-    3. GitHub Releases（框架动态）
+    3. GitHub Releases（框架 / RSI 基准 / coding agent 工程动态）
     → 统一去重、摘要级排除、时效过滤 → 分配 topic 和 index
     """
     print("   → 拉取 arXiv（分类布尔查询）...")
@@ -492,8 +436,86 @@ def fetch_papers() -> list[dict]:
     return merged
 
 
-# ================= 4. 第一次 LLM 调用：评分筛选（按赛道分批） =================
-SCORE_HEAD = """# 角色
+# ================= 4. 第一次 LLM 调用：评分筛选 =================
+def _topic_to_track(paper):
+    """topic 只是粗分桶依据，最终赛道仍以 LLM 的 track 为准。"""
+    topic = paper.get("topic") or ""
+    if topic == "Framework Updates":
+        return "framework"
+    if topic.startswith("RSI"):
+        return "rsi"
+    if topic == "Coding Agent":
+        return "coding_agent"
+    if topic == "Agentic RL":
+        return "agentic_rl"
+    combined = f"{paper.get('title', '')} {paper.get('abstract', '')}"
+    if RL_EXACT_PATTERN.search(combined):
+        return "rl"
+    return "llm_training"
+
+
+def _bucket_for_scoring(papers):
+    buckets = {key: [] for key in TRACK_ORDER}
+    for p in papers:
+        key = _topic_to_track(p)
+        if key not in buckets:
+            key = "llm_training"
+        buckets[key].append(p)
+    return {key: items[:SCORE_PER_TRACK_CAP] for key, items in buckets.items()}
+
+
+def _interleave(buckets):
+    """各赛道轮流取一条，保证每个批次里都有全部赛道。"""
+    pools = {key: list(items) for key, items in buckets.items() if items}
+    ordered = []
+    while pools:
+        for key in list(pools.keys()):
+            if pools[key]:
+                ordered.append(pools[key].pop(0))
+            if not pools[key]:
+                pools.pop(key, None)
+    return ordered
+
+
+def score_papers(papers):
+    academic = [p for p in papers if p.get("source") != "github_release"]
+    if not academic:
+        return {}
+    buckets = _bucket_for_scoring(academic)
+    ordered = _interleave(buckets)
+    batches = [
+        ordered[i : i + SCORE_BATCH_SIZE] for i in range(0, len(ordered), SCORE_BATCH_SIZE)
+    ]
+    print(f"   送评 {len(ordered)} 条，分 {len(batches)} 批")
+    for key in TRACK_ORDER:
+        print(f"      桶 {key:14s} {len(buckets[key]):3d} 条")
+
+    score_map = {}
+    for no, batch in enumerate(batches, 1):
+        print(f"   批次 {no}/{len(batches)}（{len(batch)} 条）")
+        score_map.update(_score_one_batch(batch))
+        time.sleep(1.0)
+    return score_map
+
+
+def _score_one_batch(papers):
+    """原 score_papers 的实现，原样保留，只是现在每次只喂一批。"""
+    if not papers:
+        return {}
+
+    papers_text = ""
+    for p in papers:
+        abstract_text = (p.get("abstract") or "")[:1000]
+        papers_text += (
+            f"条目{p['index']}：\n"
+            f"- 来源：{p.get('source', 'unknown')}\n"
+            f"- 类型：{p.get('topic', 'Paper')}\n"
+            f"- 标题：{p['title']}\n"
+            f"- 摘要：{abstract_text}\n"
+            f"- 发布日期：{p['published']}\n\n"
+        )
+
+    prompt = f"""# 角色
 你是AI前沿论文评审专家。请对下列条目进行5维度评分（总分100分），并分配赛道。
 
 # 排除规则（一票否决，total_score=0, track="reject", recommendation="reject"）
@@ -527,151 +549,175 @@ SCORE_HEAD = """# 角色
 - "reject": 不推荐（<60）
 
 # 输出 JSON（严格，不要包含 ```json 等 Markdown 标记）
-# 必须为输入里的每一个 index 都返回一条评分，不得遗漏。
-{
+{{
   "scores": [
-    {
+    {{
       "index": 1,
       "total_score": 85,
-      "score_breakdown": {
+      "score_breakdown": {{
         "institution_authority": 25,
         "keyword_relevance": 28,
         "timeliness": 18,
         "category_match": 8,
         "title_heat": 6
-      },
+      }},
       "track": "coding_agent",
       "recommendation": "strong"
-    }
+    }}
   ]
-}
+}}
+
+# 待评分条目列表
+{papers_text}
 """
 
-
-def _score_text(papers: list[dict]) -> str:
-    chunks = []
-    for p in papers:
-        chunk = (
-            f"条目{p['index']}：\n"
-            f"- 来源：{p.get('source', 'unknown')}\n"
-            f"- 类型：{p.get('topic', 'Paper')}\n"
-            f"- 标题：{p['title']}\n"
-            f"- 摘要：{(p.get('abstract') or '')[:1000]}\n"
-            f"- 发布日期：{p['published']}\n\n"
-        )
-        chunks.append(chunk)
-    return "".join(chunks)
-
-
-def _bucket_for_scoring(papers: list[dict]) -> dict[str, list[dict]]:
-    """按 topic→赛道分桶，桶内截断到 SCORE_PER_TRACK_CAP。"""
-    buckets: dict[str, list[dict]] = {key: [] for key in TRACK_ORDER}
-    for p in papers:
-        key = _topic_to_track(p)
-        if key not in buckets:
-            key = "llm_training"
-        buckets[key].append(p)
-    return {key: items[:SCORE_PER_TRACK_CAP] for key, items in buckets.items()}
-
-
-def _interleave(buckets: dict[str, list[dict]]) -> list[dict]:
-    """各赛道轮流取一条，保证每个批次里都有全部赛道，尾部不会被整段截断。"""
-    pools = {key: list(items) for key, items in buckets.items() if items}
-    ordered: list[dict] = []
-    while pools:
-        for key in list(pools.keys()):
-            pool = pools.get(key)
-            if pool:
-                ordered.append(pool.pop(0))
-            if not pool:
-                pools.pop(key, None)
-    return ordered
-
-
-def _score_batch(batch: list[dict]) -> dict[int, dict]:
-    prompt = f"{SCORE_HEAD}\n# 待评分条目（共 {len(batch)} 条）\n{_score_text(batch)}"
-    data = parse_json_response(call_llm(prompt, temperature=0.2, max_tokens=6000))
-    got: dict[int, dict] = {}
-    if isinstance(data, dict) and isinstance(data.get("scores"), list):
-        for item in data["scores"]:
-            if isinstance(item, dict) and "index" in item:
-                try:
-                    got[int(item["index"])] = item
-                except (TypeError, ValueError):
-                    continue
-    return got
-
-
-def score_papers(papers):
-    """按赛道分桶、小批评分；缺分只补问缺失条目，仍缺则该条目不参与选稿。"""
-    academic = [p for p in papers if p.get("source") != "github_release"]
-    if not academic:
+    content = call_llm(prompt, temperature=0.2, max_tokens=16000)
+    data = parse_json_response(content)
+    if not data or "scores" not in data:
+        print("⚠️ 评分结果解析失败，使用空评分继续。")
         return {}
 
-    buckets = _bucket_for_scoring(academic)
-    ordered = _interleave(buckets)
-    batches = [
-        ordered[i : i + SCORE_BATCH_SIZE] for i in range(0, len(ordered), SCORE_BATCH_SIZE)
-    ]
-
-    print(f"   送评 {len(ordered)} 条，分 {len(batches)} 批")
-    for key in TRACK_ORDER:
-        print(f"      桶 {key:14s} {len(buckets[key]):3d} 条")
-
     score_map = {}
-    for no, batch in enumerate(batches, 1):
-        tags = {}
-        for p in batch:
-            tags[_topic_to_track(p)] = tags.get(_topic_to_track(p), 0) + 1
-        detail = ", ".join(f"{k}={v}" for k, v in tags.items())
-        print(f"   批次 {no}/{len(batches)}（{len(batch)} 条：{detail}）")
-
-        got = _score_batch(batch)
-        missing = [p for p in batch if p["index"] not in got]
-        if missing:
-            print(f"      ⚠️ 缺 {len(missing)} 条评分，补问一次")
-            got.update(_score_batch(missing))
-            missing = [p for p in batch if p["index"] not in got]
-            if missing:
-                print(f"      ⚠️ 仍有 {len(missing)} 条缺分，本次不参与选稿")
-
-        for p in batch:
-            if p["index"] in got:
-                score_map[p["index"]] = got[p["index"]]
-        time.sleep(1.0)
-
+    for s in data["scores"]:
+        if isinstance(s, dict) and "index" in s:
+            score_map[s["index"]] = s
     return score_map
 
 
 # ================= 5. 第二次 LLM 调用：生成完整报告 =================
-def _report_candidates(papers: list[dict], score_map: dict[int, dict]) -> dict[str, list[dict]]:
-    """给成稿 prompt 用的候选：每个赛道取分数最高的若干条。"""
-    grouped: dict[str, list[dict]] = {key: [] for key in TRACK_ORDER}
-    for p in papers:
-        if p.get("source") == "github_release":
-            continue
-        if p["index"] not in score_map:
-            continue
-        track = score_map[p["index"]].get("track")
-        if track not in grouped:
-            track = _topic_to_track(p)
-        if track not in grouped:
-            continue
-        grouped[track].append(p)
+def _count_track(track):
+    return len(track.get("recommended") or []) + len(track.get("worth_knowing") or [])
 
-    for key in grouped:
-        grouped[key].sort(
-            key=lambda p: score_map[p["index"]].get("total_score", 0), reverse=True
+
+def _track_key_of(name):
+    raw = str(name or "")
+    low = raw.lower()
+    if "框架" in raw:
+        return "framework"
+    if "rsi" in low or "自进化" in raw:
+        return "rsi"
+    if "coding" in low:
+        return "coding_agent"
+    if "agentic" in low or "多智能体" in raw:
+        return "agentic_rl"
+    if "训练" in raw or "对齐" in raw:
+        return "llm_training"
+    if "强化学习" in raw or re.search(r"\brl\b", low):
+        return "rl"
+    return "other"
+
+
+def _top_up_short_tracks(report_data, papers, score_map):
+    """某个赛道不足下限时，单独再请求一次模型补写该赛道（正文仍由模型生成）。"""
+    tracks = report_data.get("paper_tracks") or []
+    by_key = {}
+    for t in tracks:
+        if isinstance(t, dict):
+            by_key.setdefault(_track_key_of(t.get("track_name", "")), t)
+
+    for key in TRACK_ORDER:
+        track = by_key.get(key)
+        if track is None or _count_track(track) >= TRACK_MIN[key]:
+            continue
+
+        need = TRACK_MIN[key] - _count_track(track)
+        own = [p for p in papers if p.get("index") in score_map
+               and score_map[p["index"]].get("track") == key]
+        own.sort(key=lambda p: score_map[p["index"]].get("total_score", 0), reverse=True)
+        pool = own[:7]
+        titles = set()
+        for field in ("recommended", "worth_knowing"):
+            for item in track.get(field) or []:
+                titles.add(_norm_title(item.get("title", "")))
+        pool = [p for p in pool if _norm_title(p["title"]) not in titles]
+        if len(pool) < need:
+            extra = sorted(
+                (p for p in papers
+                 if p.get("index") in score_map
+                 and score_map[p["index"]].get("track") != "reject"
+                 and _norm_title(p["title"]) not in titles),
+                key=lambda p: score_map[p["index"]].get("total_score", 0),
+                reverse=True,
+            )
+            seen = {p["index"] for p in pool}
+            pool += [p for p in extra if p["index"] not in seen][: need + 3]
+        if not pool:
+            print(f"   ⚠️ {key} 赛道只有 {_count_track(track)} 篇，且没有候选可补")
+            continue
+
+        print(f"   ↻ {key} 赛道只有 {_count_track(track)} 篇，补写 {min(need, len(pool))} 篇")
+        blocks = "".join(
+            f"条目{p['index']}：\n- 标题：{p['title']}\n- 链接：{p['url']}\n"
+            f"- 作者：{p['authors']}\n- 发布：{p['published']}\n"
+            f"- 摘要：{(p.get('abstract') or '')[:1000]}\n\n"
+            for p in pool
         )
-        grouped[key] = grouped[key][:REPORT_CANDIDATE_PER_TRACK]
-    return grouped
+        prompt = f"""# 任务
+下面这些论文已经预评分，请为其中 {min(need, len(pool))} 篇写周报条目，放进「{TRACK_LABELS[key]}」赛道。
+- 只能从给定候选里选，标题照抄
+- 「核心贡献」100-150 字，只能来自给定摘要，禁止编造
+- 所有字段用中文（论文标题、模型名等专有名词保留原文），不要粘贴英文摘要原句
+- 纯 JSON，不要 Markdown 代码块
+
+# 输出
+{{"recommended": [{{"title": "标题", "url": "链接", "authors": "作者", "published": "日期",
+  "total_score": 85, "score_breakdown": {{"institution_authority": 24, "keyword_relevance": 28,
+  "timeliness": 18, "category_match": 8, "title_heat": 7}},
+  "core_contribution": "核心贡献", "technical_highlights": "亮点", "difficulty": "Low"}}],
+ "worth_knowing": [{{"title": "标题", "url": "链接", "one_line_summary": "一句话", "highlights": "亮点"}}]}}
+
+# 候选论文
+{blocks}
+"""
+        data = parse_json_response(call_llm(prompt, temperature=0.2, max_tokens=6000))
+        if not isinstance(data, dict):
+            print(f"   ⚠️ {key} 补写失败，保持 {_count_track(track)} 篇")
+            continue
+        for field in ("recommended", "worth_knowing"):
+            for item in data.get(field) or []:
+                if not isinstance(item, dict) or not item.get("title"):
+                    continue
+                if _norm_title(item["title"]) in titles:
+                    continue
+                titles.add(_norm_title(item["title"]))
+                track.setdefault(field, []).append(item)
+                if _count_track(track) >= TRACK_MIN[key]:
+                    break
+            if _count_track(track) >= TRACK_MIN[key]:
+                break
+        print(f"   ✅ {key} 补到 {_count_track(track)} 篇")
+    return report_data
 
 
-QUOTA_TEXT = "\n".join(
-    f"  - {TRACK_LABELS[key]}：{TRACK_MIN[key]}-{TRACK_MAX[key]} 篇" for key in TRACK_ORDER
-)
+def generate_report_with_llm(papers, score_map):
+    if not papers:
+        return None
 
-JSON_TEMPLATE = """
+    current_date = datetime.now().strftime("%Y-%m-%d")
+
+    papers_text = ""
+    for p in papers:
+        s = score_map.get(p["index"], {})
+        score_info = ""
+        if s and s.get("total_score") is not None:
+            score_info = (
+                f"- 预评分：总分 {s.get('total_score')}，赛道={s.get('track')}，建议={s.get('recommendation')}\n"
+                f"- 评分明细：{json.dumps(s.get('score_breakdown', {}), ensure_ascii=False)}\n"
+            )
+        papers_text += (
+            f"条目{p['index']}：\n"
+            f"- 来源：{p.get('source', 'unknown')}\n"
+            f"- 类型：{p.get('topic', 'Paper')}\n"
+            f"- 标题：{p['title']}\n"
+            f"- 链接：{p['url']}\n"
+            f"- 作者/来源：{p['authors']}\n"
+            f"- 摘要/Release Note：{(p.get('abstract') or '')[:1200]}\n"
+            f"- 发布日期：{p['published']}\n"
+            f"- 分类：{p['categories']}\n"
+            f"{score_info}\n"
+        )
+
+    json_template = """
 {
   "report_date": "DATE_PLACEHOLDER",
   "executive_summary": {
@@ -680,7 +726,7 @@ JSON_TEMPLATE = """
     "agentic_rl": "通用 Agentic RL / 多智能体领域本周最重要发现（1-2句话）",
     "llm_training": "LLM 训练/对齐领域本周最重要发现（1-2句话）",
     "rsi_self_evolution": "RSI / 自进化领域本周最重要发现（1-2句话）",
-    "framework_updates": "训练框架本周动态总结（1-2句话，若无更新则写'本周无重要更新'）"
+    "framework_updates": "训练框架 / RSI 基准 / Coding Agent 仓库本周动态总结（1-2句话，若无更新则写'本周无重要更新'）"
   },
   "cross_insights": [
     {"title": "洞察标题", "content": "洞察详细描述"}
@@ -719,6 +765,168 @@ JSON_TEMPLATE = """
           "application_tip": "落地提示"
         }
       ]
+    },
+    {
+      "track_name": "💻 Coding Agent",
+      "recommended": [
+        {
+          "title": "论文标题",
+          "url": "链接",
+          "authors": "作者信息",
+          "published": "发布日期",
+          "total_score": 85,
+          "score_breakdown": {
+            "institution_authority": 25,
+            "keyword_relevance": 28,
+            "timeliness": 18,
+            "category_match": 8,
+            "title_heat": 6
+          },
+          "core_contribution": "核心贡献详述（问题→方法→结果，严格基于原文）",
+          "technical_highlights": "技术亮点",
+          "differentiation": "与现有工作的差异",
+          "code_availability": "代码/复现信息",
+          "application_direction": "落地方向",
+          "difficulty": "Low"
+        }
+      ],
+      "worth_knowing": [
+        {
+          "title": "论文标题",
+          "url": "链接",
+          "one_line_summary": "一句话总结",
+          "highlights": "亮点",
+          "application_tip": "落地提示"
+        }
+      ]
+    },
+    {
+      "track_name": "🤖 Agentic RL / 多智能体",
+      "recommended": [
+        {
+          "title": "论文标题",
+          "url": "链接",
+          "authors": "作者信息",
+          "published": "发布日期",
+          "total_score": 85,
+          "score_breakdown": {
+            "institution_authority": 25,
+            "keyword_relevance": 28,
+            "timeliness": 18,
+            "category_match": 8,
+            "title_heat": 6
+          },
+          "core_contribution": "核心贡献详述（问题→方法→结果，严格基于原文）",
+          "technical_highlights": "技术亮点",
+          "differentiation": "与现有工作的差异",
+          "code_availability": "代码/复现信息",
+          "application_direction": "落地方向",
+          "difficulty": "Low"
+        }
+      ],
+      "worth_knowing": [
+        {
+          "title": "论文标题",
+          "url": "链接",
+          "one_line_summary": "一句话总结",
+          "highlights": "亮点",
+          "application_tip": "落地提示"
+        }
+      ]
+    },
+    {
+      "track_name": "🏋️ LLM 训练/对齐",
+      "recommended": [
+        {
+          "title": "论文标题",
+          "url": "链接",
+          "authors": "作者信息",
+          "published": "发布日期",
+          "total_score": 85,
+          "score_breakdown": {
+            "institution_authority": 25,
+            "keyword_relevance": 28,
+            "timeliness": 18,
+            "category_match": 8,
+            "title_heat": 6
+          },
+          "core_contribution": "核心贡献详述（问题→方法→结果，严格基于原文）",
+          "technical_highlights": "技术亮点",
+          "differentiation": "与现有工作的差异",
+          "code_availability": "代码/复现信息",
+          "application_direction": "落地方向",
+          "difficulty": "Low"
+        }
+      ],
+      "worth_knowing": [
+        {
+          "title": "论文标题",
+          "url": "链接",
+          "one_line_summary": "一句话总结",
+          "highlights": "亮点",
+          "application_tip": "落地提示"
+        }
+      ]
+    },
+    {
+      "track_name": "🔄 RSI / 自进化",
+      "recommended": [
+        {
+          "title": "论文标题",
+          "url": "链接",
+          "authors": "作者信息",
+          "published": "发布日期",
+          "total_score": 85,
+          "score_breakdown": {
+            "institution_authority": 25,
+            "keyword_relevance": 28,
+            "timeliness": 18,
+            "category_match": 8,
+            "title_heat": 6
+          },
+          "core_contribution": "核心贡献详述（问题→方法→结果，严格基于原文）",
+          "technical_highlights": "技术亮点",
+          "differentiation": "与现有工作的差异",
+          "code_availability": "代码/复现信息",
+          "application_direction": "落地方向",
+          "difficulty": "Low"
+        }
+      ],
+      "worth_knowing": [
+        {
+          "title": "论文标题",
+          "url": "链接",
+          "one_line_summary": "一句话总结",
+          "highlights": "亮点",
+          "application_tip": "落地提示"
+        }
+      ]
+    },
+    {
+      "track_name": "🛠️ 框架与基准动态",
+      "recommended": [
+        {
+          "title": "框架/仓库名称及版本",
+          "url": "GitHub Release 链接",
+          "authors": "N/A",
+          "published": "发布日期",
+          "total_score": "N/A",
+          "score_breakdown": {
+            "institution_authority": "N/A",
+            "keyword_relevance": "N/A",
+            "timeliness": "N/A",
+            "category_match": "N/A",
+            "title_heat": "N/A"
+          },
+          "core_contribution": "核心更新内容总结（1-2句话）",
+          "technical_highlights": "重要新特性",
+          "differentiation": "N/A",
+          "code_availability": "N/A",
+          "application_direction": "N/A",
+          "difficulty": "N/A"
+        }
+      ],
+      "worth_knowing": []
     }
   ],
   "top_papers": [
@@ -727,42 +935,7 @@ JSON_TEMPLATE = """
 }
 """
 
-
-def _papers_text(papers: list[dict], score_map: dict[int, dict]) -> str:
-    chunks = []
-    for p in papers:
-        s = score_map.get(p["index"], {})
-        score_info = ""
-        if s and s.get("total_score") is not None:
-            score_info = (
-                f"- 预评分：总分 {s.get('total_score')}，赛道={s.get('track')}，建议={s.get('recommendation')}\n"
-                f"- 评分明细：{json.dumps(s.get('score_breakdown', {}), ensure_ascii=False)}\n"
-            )
-        chunks.append(
-            f"条目{p['index']}：\n"
-            f"- 来源：{p.get('source', 'unknown')}\n"
-            f"- 类型：{p.get('topic', 'Paper')}\n"
-            f"- 标题：{p['title']}\n"
-            f"- 链接：{p['url']}\n"
-            f"- 作者/来源：{p['authors']}\n"
-            f"- 摘要/Release Note：{(p.get('abstract') or '')[:1200]}\n"
-            f"- 发布日期：{p['published']}\n"
-            f"- 分类：{p['categories']}\n"
-            f"{score_info}\n"
-        )
-    return "".join(chunks)
-
-
-def generate_report_with_llm(papers, score_map):
-    if not papers:
-        return None
-
-    current_date = datetime.now().strftime("%Y-%m-%d")
-    candidates = _report_candidates(papers, score_map)
-    report_papers = [p for key in TRACK_ORDER for p in candidates[key]]
-    frameworks = [p for p in papers if p.get("source") == "github_release"]
-
-    json_template = JSON_TEMPLATE.replace("DATE_PLACEHOLDER", current_date)
+    json_template = json_template.replace("DATE_PLACEHOLDER", current_date)
 
     prompt = f"""# 角色定义
 你是AI前沿论文评审专家兼周报编辑，专注于以下领域：
@@ -771,161 +944,52 @@ def generate_report_with_llm(papers, score_map):
 3. 通用 Agentic RL / 多智能体系统
 4. LLM 训练与对齐
 5. RSI / 自进化：递归自我改进、自举、自生成数据/课程、自我奖励、自修改代码/工具、开放式进化
-6. 框架动态：训练框架的 GitHub 更新
+6. 框架与基准动态：训练框架、RSI 基准、Coding Agent 核心仓库的 GitHub 更新
 
 ⚠️ 不关注纯机器人（Robotics）、具身智能硬件、世界模型（World Model）相关的研究。
 
 # 任务目标
 基于第一次预评分结果，对**学术论文**进行筛选与报告生成：
 - 选出 {REPORT_PAPER_TARGET_MIN}-{REPORT_PAPER_TARGET_MAX} 篇学术论文
-- 按下面的赛道配额分配（候选足够时必须满足，某个赛道候选不足时按实际篇数写，不要空着不写）：
+- 赛道配额（候选足够时必须满足；某赛道确实不足就按实际篇数写，不要整段留空、也不要拿别的赛道凑）：
 {QUOTA_TEXT}
 - 每个赛道内部：得分最高的 1-2 篇放「强烈推荐」，其余放「值得知道」
-- 将 [Framework Update] 条目放入「{FRAMEWORK_TRACK_LABEL}」赛道的「强烈推荐」中
-- top_papers 给 {TOP_PAPERS_COUNT} 篇
+- 将选中论文合理分配到前 5 个赛道（RL / Coding Agent / Agentic RL / LLM 训练对齐 / RSI 自进化）的「强烈推荐」或「值得知道」中
+- 将 [Framework Update] 条目放入第 6 个赛道（"🛠️ 框架与基准动态"）的「强烈推荐」中
 - 生成完整周报结构化 JSON
 
 # RSI / 自进化判定标准
 - 强 RSI：改进后的系统能提升"自我改进能力"本身，形成递归闭环；如自修改代码、自生成数据并再训练、自奖励、开放式进化、Gödel Machine 类
-- 弱 RSI（self-refine / reflexion / self-debug / self-instruct）：仅当与 coding agent 或训练闭环结合时才归入 RSI 赛道，recommendation 最多 "worth_knowing"；否则按主要内容归入其他赛道
-- RSI 赛道目标 {TRACK_MIN["rsi"]} 篇：强信号不足时，可以把与 coding agent 或训练闭环结合的弱 RSI 放进「值得知道」，但不得把弱 RSI 写成重大突破；同时在 executive_summary.rsi_self_evolution 中如实说明"本周强信号较少"
+- 弱 RSI（self-refine / reflexion / self-debug / self-instruct）：仅作为相关线索，仅当与 coding agent 或训练闭环结合时才归入 RSI 赛道，recommendation 最多 "worth_knowing"；否则按主要内容归入其他赛道。
 
 # 输出 JSON 结构 (严格遵循，不要包含 ```json 等 Markdown 标记)
 {json_template}
 
 # 约束
 - ⚠️ 绝对真实性约束：所有「核心贡献」、「技术亮点」必须严格基于提供的 abstract/release note 原文总结，严禁编造任何未提及的实验数据、指标或结论！
-- ⚠️ 语言约束：所有字段一律用中文书写（论文标题、作者、仓库名、模型名等专有名词保留原文），不要直接粘贴英文摘要句子。
-- ⚠️ 框架更新约束：[Framework Update] 开头的条目仅放入 "{FRAMEWORK_TRACK_LABEL}" 赛道，评分字段填 "N/A"，且不得出现在其他学术赛道或 top_papers 中。
+- ⚠️ 框架更新约束：[Framework Update] 开头的条目仅放入 "🛠️ 框架与基准动态" 赛道，评分字段填 "N/A"，且不得出现在其他学术赛道或 top_papers 中。
 - ⚠️ 排除约束：严禁收录机器人、具身智能硬件、世界模型相关论文；即使预评分给了高分，也必须丢弃。
+- ⚠️ RSI 质量约束：不要为了填充 RSI 赛道而将弱 RSI（self-refine 等）强行放入。若本周 RSI 强信号论文不足，RSI 赛道可以只有 1 篇甚至为空，但需在 executive_summary.rsi_self_evolution 中如实说明"本周 RSI 强信号论文较少"。
 - 每篇论文的「核心贡献」控制在 100-150 字以内。
 - 「值得知道」部分只保留「一句话总结」和「亮点」。
 - 仅返回纯 JSON，绝对不要包含任何额外的解释文本或 Markdown 标记。
 
 # 待分析内容列表：
-{_papers_text(report_papers + frameworks, score_map)}
+{papers_text}
 """
 
-    print(
-        f"   成稿输入 {len(report_papers)} 篇论文 + {len(frameworks)} 条框架"
-        f"（约 {len(prompt) // 4} tokens）"
-    )
-    report_data = parse_json_response(call_llm(prompt, temperature=0.2, max_tokens=16000))
+    content = call_llm(prompt, temperature=0.2, max_tokens=18000)
+    report_data = parse_json_response(content)
 
     if report_data:
         report_data = _enforce_framework_track(report_data)
         report_data = _enforce_exclusions(report_data)
-        report_data = _top_up_short_tracks(report_data, candidates, score_map, papers, current_date)
-    return report_data
-
-
-def _count_track(track: dict) -> int:
-    return len(track.get("recommended") or []) + len(track.get("worth_knowing") or [])
-
-
-def _top_up_short_tracks(report_data, candidates, score_map, papers, current_date):
-    """某个赛道不足下限时，单独再请求一次模型补写该赛道（正文仍由模型生成）。"""
-    tracks = report_data.get("paper_tracks") or []
-    by_key = {_track_key(t.get("track_name", "")): t for t in tracks if isinstance(t, dict)}
-
-    for key in TRACK_ORDER:
-        track = by_key.get(key)
-        if track is None:
-            continue
-        have = _count_track(track)
-        if have >= TRACK_MIN[key]:
-            continue
-
-        need = TRACK_MIN[key] - have
-        pool = list(candidates.get(key) or [])
-        if len(pool) < need:
-            # 模型把这条赛道的论文标到别的赛道去了，给一个按分数排序的兜底池，让它自己挑
-            used = {p["index"] for p in pool}
-            extra = sorted(
-                (
-                    p
-                    for p in papers
-                    if p.get("source") != "github_release"
-                    and p["index"] in score_map
-                    and score_map[p["index"]].get("track") not in (None, "reject")
-                    and p["index"] not in used
-                ),
-                key=lambda p: score_map[p["index"]].get("total_score", 0),
-                reverse=True,
+        report_data = _top_up_short_tracks(report_data, papers, score_map)
+        if not report_data.get("top_papers"):
+            print(
+                "   ⚠️ 模型没返回 top_papers，本次报告不会有 Top Papers 段"
+                "（报告内容变长后被截断时常见，可调大 max_tokens 复跑）"
             )
-            pool.extend(extra[: max(need + 3, 6)])
-
-        titles = {_norm_title(i.get("title", "")) for i in track.get("recommended", [])}
-        titles |= {_norm_title(i.get("title", "")) for i in track.get("worth_knowing", [])}
-        pool = [p for p in pool if _norm_title(p["title"]) not in titles]
-        if not pool:
-            print(f"   ⚠️ {key} 赛道只有 {have} 篇，且没有候选可补")
-            continue
-
-        need = min(need, len(pool))
-        print(f"   ↻ {key} 赛道只有 {have} 篇，补写 {need} 篇")
-        prompt = f"""# 角色
-你是AI前沿论文评审专家兼周报编辑。
-
-# 任务
-下面这些论文已经预评分，现在只需要你为其中 {need} 篇写周报条目，放进赛道「{TRACK_LABELS[key]}」。
-
-- 只输出 JSON，不要解释文字或 Markdown 代码块
-- 优先选预评分高的
-- 每篇都要写：title（照抄给定标题）、url、authors、published、total_score（照抄预评分）、score_breakdown（照抄预评分）
-- 「核心贡献」100-150 字，只能来自给定摘要，禁止编造数字/指标/结论/机构
-- 所有字段用中文书写（论文标题、作者、模型名等专有名词保留原文），不要粘贴英文摘要原句
-- 如果候选论文更接近「值得知道」，就放进 worth_knowing
-
-# 输出格式
-{{
-  "track_name": "{TRACK_LABELS[key]}",
-  "recommended": [
-    {{
-      "title": "论文标题",
-      "url": "链接",
-      "authors": "作者信息",
-      "published": "发布日期",
-      "total_score": 85,
-      "score_breakdown": {{"institution_authority": 25, "keyword_relevance": 28, "timeliness": 18, "category_match": 8, "title_heat": 6}},
-      "core_contribution": "核心贡献",
-      "technical_highlights": "技术亮点",
-      "difficulty": "Low"
-    }}
-  ],
-  "worth_knowing": [
-    {{"title": "论文标题", "url": "链接", "one_line_summary": "一句话总结", "highlights": "亮点"}}
-  ]
-}}
-
-# 候选论文
-{_papers_text(pool, score_map)}
-"""
-        data = parse_json_response(call_llm(prompt, temperature=0.2, max_tokens=6000))
-        if not isinstance(data, dict):
-            print(f"   ⚠️ {key} 补写失败，保持 {have} 篇")
-            continue
-
-        added = 0
-        for field in ("recommended", "worth_knowing"):
-            bucket = data.get(field)
-            if not isinstance(bucket, list):
-                continue
-            target = track.setdefault(field, [])
-            for item in bucket:
-                if not isinstance(item, dict) or not item.get("title"):
-                    continue
-                if _norm_title(item["title"]) in titles:
-                    continue
-                titles.add(_norm_title(item["title"]))
-                target.append(item)
-                added += 1
-                if _count_track(track) >= TRACK_MIN[key]:
-                    break
-            if _count_track(track) >= TRACK_MIN[key]:
-                break
-        print(f"   ✅ {key} 补到 {_count_track(track)} 篇（本次新增 {added}）")
-
     return report_data
 
 
@@ -1111,11 +1175,7 @@ def push_notification(page_url):
 
 
 # ================= 主流程 =================
-def main():
-    parser = argparse.ArgumentParser(description="AI 前沿周报")
-    parser.add_argument("--collect-only", action="store_true", help="只采集，不调用 LLM")
-    args = parser.parse_args()
-
+if __name__ == "__main__":
     print("1. 正在从多源获取论文与框架数据...")
     papers = fetch_papers()
     print(f"   最终候选 {len(papers)} 条。")
@@ -1123,14 +1183,6 @@ def main():
     if not papers:
         print("❌ 未找到条目，退出。")
         raise SystemExit(0)
-
-    if args.collect_only:
-        buckets = _bucket_for_scoring([p for p in papers if p.get("source") != "github_release"])
-        for key in TRACK_ORDER:
-            print(f"      {key:14s} {len(buckets[key]):3d} 条送评")
-        for p in papers:
-            print(f"   [{p['index']}] ({p['source']}/{p.get('topic')}) {p['title'][:80]}")
-        return
 
     print("2. 第一次 LLM 调用：论文评分与赛道分类...")
     score_map = score_papers(papers)
@@ -1142,10 +1194,6 @@ def main():
     if not report_data:
         print("❌ 大模型未能返回有效的 JSON 数据，请检查 API 配置或重试。")
         raise SystemExit(1)
-
-    for track in report_data.get("paper_tracks", []):
-        n = _count_track(track)
-        print(f"      {track.get('track_name', '?'):22s} {n} 篇")
 
     print("4. 正在处理 Markdown 格式并渲染精美 HTML...")
     clean_data = process_markdown_to_html(report_data)
@@ -1163,10 +1211,7 @@ def main():
         github_pages_url = "（本地运行，未配置 GitHub Pages 地址）"
 
     push_notification(github_pages_url)
-
-
-if __name__ == "__main__":
-    main()
+   
 #########################################################################################################################
 
 # import os
